@@ -569,6 +569,17 @@
 						/>
 						<span>{$t('brain_windows')}</span>
 					</label>
+					{#if $settings.brain.windows}
+						<div class="field">
+							<span>{$t('brain_window_delay')}</span>
+							<input
+								class="text short"
+								value={$settings.brain.windowDelay}
+								inputmode="numeric"
+								onchange={(e) => setBrainNumber('windowDelay', e.currentTarget.value)}
+							/>
+						</div>
+					{/if}
 					<label class="switch">
 						<input
 							type="checkbox"

@@ -9,7 +9,15 @@ import { loadSettings, read, write } from '$lib/server/store';
 import { callService, haReady, watchedStates } from '$lib/server/ha';
 import { currentRooms } from '$lib/server/heat';
 import { publish } from '$lib/server/bus';
-import { decide, emptyMemory, nextChange, type Memory, type RoomPlan } from '$lib/brain';
+import {
+	decide,
+	emptyMemory,
+	nextChange,
+	rememberWindows,
+	type Memory,
+	type RoomPlan,
+	type Wanted
+} from '$lib/brain';
 import { zoneFor } from '$lib/rooms';
 import { houseMode } from '$lib/houseMode';
 import type { BrainStatus, Decision } from '$lib/types';
@@ -102,6 +110,7 @@ export async function round() {
 		}
 
 		const done: Decision[] = [];
+		const went: Wanted[] = [];
 		const live = settings.brain.enabled && !settings.brain.dryRun;
 		if (!live || haReady()) {
 			for (const item of result.send) {
@@ -133,8 +142,10 @@ export async function round() {
 				// a failed command is tried again after the gap, not every minute
 				mem.sent[item.entity] = { at: now, temp: item.temperature, ...(!live && { dry: true }) };
 				done.push(decision);
+				went.push(item);
 			}
 		}
+		rememberWindows(mem, result.plans, result.wanted, went);
 		await logDecisions(done);
 		await saveMemory();
 		publish({ kind: 'brain', brain: await brainStatus() });

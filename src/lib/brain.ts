@@ -69,9 +69,24 @@ export interface Memory {
 	overrides: Record<string, Override>;
 	/** the last setpoint sent (or, in the trial mode, that would have been) */
 	sent: Record<string, { at: number; temp: number; dry?: boolean }>;
+	/** rooms whose valves were closed for an open window: their reopen goes out at once */
+	windowClosed: Record<string, boolean>;
 }
 
-export const emptyMemory = (): Memory => ({ calling: {}, overrides: {}, sent: {} });
+export const emptyMemory = (): Memory => ({
+	calling: {},
+	overrides: {},
+	sent: {},
+	windowClosed: {}
+});
+
+/** an open window counts once it has stayed open for windowDelay minutes */
+export function windowCounts(reading: RoomReading, brain: BrainSettings, now: number) {
+	if (!brain.windows || !reading.windowOpen) return false;
+	const delay = (brain.windowDelay ?? 0) * 60_000;
+	if (delay <= 0 || reading.windowOpenSince === undefined) return true;
+	return now - reading.windowOpenSince >= delay;
+}
 
 /** where a room's target comes from: the house mode lowers the schedule's, never a manual change */
 export type Source = 'schedule' | 'override' | 'away' | 'vacation';
@@ -156,7 +171,7 @@ export function planRoom(
 	const plan = { ...base, managed: true, target, source, until };
 	const vars = { ...base.vars, target: fmt(target) };
 
-	if (brain.windows && reading.windowOpen)
+	if (windowCounts(reading, brain, now))
 		return { ...plan, calling: false, reason: 'brain_window', vars };
 	const value = reading.value;
 	if (value === undefined) {
@@ -188,9 +203,12 @@ export function wanted(
 	plans: RoomPlan[],
 	brain: BrainSettings,
 	states: Record<string, HaState>,
-	zone: string | undefined
+	zone: string | undefined,
+	memory?: Memory
 ): Wanted[] {
 	const out: Wanted[] = [];
+	// a room whose window closed again gets its heat back now, not after the gap
+	const reopening = (roomId: string) => !!memory?.windowClosed?.[roomId];
 	const byId = new Map(plans.map((plan) => [plan.roomId, plan]));
 	for (const { room, reading } of inputs) {
 		const plan = byId.get(room.id);
@@ -207,7 +225,10 @@ export function wanted(
 				roomId: room.id,
 				temperature,
 				...(open && state.state === 'off' && { hvacMode: 'heat' as const }),
-				urgent: window || (reading.value !== undefined && reading.value < brain.frostTemp),
+				urgent:
+					window ||
+					(open && reopening(room.id)) ||
+					(reading.value !== undefined && reading.value < brain.frostTemp),
 				reason: open ? 'brain_trv_open' : window ? 'brain_trv_window' : 'brain_trv_close',
 				vars: { ...plan.vars, sp: String(temperature) }
 			});
@@ -250,7 +271,7 @@ export function wanted(
 		kind: 'zone',
 		temperature,
 		...(state.state === 'off' && { hvacMode: 'heat' as const }),
-		urgent: false,
+		urgent: needing.some((plan) => reopening(plan.roomId)),
 		reason: 'brain_zone_demand',
 		vars: { sp: String(temperature), rooms: needing.map((plan) => plan.vars.name).join(', ') }
 	});
@@ -295,6 +316,26 @@ export function decide(
 	const plans = inputs.map((input) =>
 		planRoom(input, schedules[input.room.id], brain, memory, now, mode)
 	);
-	const all = wanted(inputs, plans, brain, states, zone);
+	const all = wanted(inputs, plans, brain, states, zone, memory);
 	return { plans, wanted: all, send: brain.enabled ? toSend(all, states, memory, brain, now) : [] };
+}
+
+/**
+ * After a round, which rooms are closed for a window: set when a valve's
+ * window command went out; cleared when the window no longer counts and
+ * the room's valve got another command, or has no reopen waiting (it
+ * stays closed because the room is warm).
+ */
+export function rememberWindows(memory: Memory, plans: RoomPlan[], all: Wanted[], sent: Wanted[]) {
+	memory.windowClosed ??= {};
+	for (const item of sent)
+		if (item.kind === 'trv' && item.roomId && item.reason === 'brain_trv_window')
+			memory.windowClosed[item.roomId] = true;
+	for (const plan of plans) {
+		if (!memory.windowClosed[plan.roomId] || plan.reason === 'brain_window') continue;
+		const mine = (item: Wanted) => item.kind === 'trv' && item.roomId === plan.roomId;
+		const commanded = sent.some(mine);
+		const waiting = all.some((item) => mine(item) && item.reason === 'brain_trv_open');
+		if (commanded || !waiting) delete memory.windowClosed[plan.roomId];
+	}
 }

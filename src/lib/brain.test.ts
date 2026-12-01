@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { decide, emptyMemory, fit, nextChange, scheduleTarget, toSend } from '$lib/brain';
+import {
+	decide,
+	emptyMemory,
+	fit,
+	nextChange,
+	rememberWindows,
+	scheduleTarget,
+	toSend,
+	type Memory
+} from '$lib/brain';
 import { DEFAULT_SETTINGS, type HaState, type Room, type RoomReading } from '$lib/types';
 import { houseMode, type HouseMode } from '$lib/houseMode';
 
@@ -279,5 +288,112 @@ describe('house mode', () => {
 			target: 21,
 			source: 'schedule'
 		});
+	});
+});
+
+describe('open window: wait before closing, reopen at once', () => {
+	const MIN = 60_000;
+	const states = { 'climate.v1': trv('climate.v1', 23), [ZONE]: trv(ZONE, 21) };
+	const bed = room('bed', ['climate.v1']);
+	// the room is cold and has been heating: valve open at 23, zone at 21
+	const openFor = (minutes: number | undefined) => [
+		{
+			room: bed,
+			reading: {
+				...reading('bed', 19, minutes !== undefined),
+				...(minutes !== undefined && { windowOpenSince: now - minutes * MIN })
+			},
+			zone: ZONE
+		}
+	];
+	const heating = (): Memory => ({
+		...emptyMemory(),
+		calling: { bed: true },
+		sent: {
+			'climate.v1': { at: now - 30 * MIN, temp: 23 },
+			[ZONE]: { at: now - 30 * MIN, temp: 21 }
+		}
+	});
+	const run = (minutes: number | undefined, memory: Memory, settings = brain, at = now) =>
+		decide(openFor(minutes), { bed: schedule() }, settings, states, ZONE, memory, at);
+
+	it('keeps heating while the window has been open less than windowDelay', () => {
+		const result = run(1, heating());
+		expect(result.plans[0]).toMatchObject({ reason: 'brain_wants_heat', calling: true });
+		expect(result.send).toEqual([]);
+		expect(result.wanted.find((item) => item.entity === 'climate.v1')).toMatchObject({
+			temperature: 23,
+			reason: 'brain_trv_open'
+		});
+	});
+
+	it('closes the valve at once after windowDelay', () => {
+		const result = run(2, heating());
+		expect(result.plans[0].reason).toBe('brain_window');
+		expect(result.send.find((item) => item.entity === 'climate.v1')).toMatchObject({
+			temperature: 5,
+			urgent: true,
+			reason: 'brain_trv_window'
+		});
+	});
+
+	it('with windowDelay 0 closes on the first round', () => {
+		const result = run(0, heating(), { ...brain, windowDelay: 0 });
+		expect(result.plans[0].reason).toBe('brain_window');
+		expect(result.send.map((item) => item.reason)).toContain('brain_trv_window');
+	});
+
+	it('reopens the valve and raises the zone on the round after the window closes', () => {
+		const memory = heating();
+		// the window has been open 2 min: valve closes, the zone goes to eco (it waits the gap)
+		const closing = run(2, memory);
+		rememberWindows(memory, closing.plans, closing.wanted, closing.send);
+		for (const item of closing.send) memory.sent[item.entity] = { at: now, temp: item.temperature };
+		expect(memory.windowClosed).toEqual({ bed: true });
+		// the zone was sent to eco anyway (the test pretends it went out)
+		memory.sent[ZONE] = { at: now, temp: 17 };
+		const shut = { ...states, 'climate.v1': trv('climate.v1', 5), [ZONE]: trv(ZONE, 17) };
+
+		// 3 minutes later the window is closed (minMinutes is 15)
+		const later = now + 3 * MIN;
+		const back = decide(openFor(undefined), { bed: schedule() }, brain, shut, ZONE, memory, later);
+		expect(back.send).toEqual([
+			expect.objectContaining({ entity: 'climate.v1', reason: 'brain_trv_open', urgent: true }),
+			expect.objectContaining({ entity: ZONE, reason: 'brain_zone_demand', urgent: true })
+		]);
+		rememberWindows(memory, back.plans, back.wanted, back.send);
+		expect(memory.windowClosed).toEqual({});
+		for (const item of back.send) memory.sent[item.entity] = { at: later, temp: item.temperature };
+
+		// a later ordinary change waits the gap again
+		const warm = { ...states, 'climate.v1': trv('climate.v1', 23) };
+		const after = now + 6 * MIN;
+		const input = [{ room: bed, reading: reading('bed', 22), zone: ZONE }];
+		const ordinary = decide(input, { bed: schedule() }, brain, warm, ZONE, memory, after);
+		expect(ordinary.wanted.find((item) => item.entity === 'climate.v1')).toMatchObject({
+			reason: 'brain_trv_close',
+			urgent: false
+		});
+		expect(ordinary.send).toEqual([]);
+	});
+
+	it('forgets the window when the room stays closed because it is warm', () => {
+		const memory = { ...emptyMemory(), windowClosed: { bed: true } };
+		const input = [{ room: bed, reading: reading('bed', 22), zone: ZONE }];
+		const shut = { ...states, 'climate.v1': trv('climate.v1', 5) };
+		const result = decide(input, { bed: schedule() }, brain, shut, ZONE, memory, now);
+		rememberWindows(memory, result.plans, result.wanted, result.send);
+		expect(memory.windowClosed).toEqual({});
+	});
+
+	it('loads an old brain.json without windowClosed', () => {
+		const old = { calling: { bed: true }, overrides: {}, sent: {} };
+		const memory: Memory = { ...emptyMemory(), ...old };
+		expect(memory.windowClosed).toEqual({});
+		expect(() => run(undefined, memory)).not.toThrow();
+		const bare = old as unknown as Memory;
+		const result = run(2, bare);
+		expect(() => rememberWindows(bare, result.plans, result.wanted, result.send)).not.toThrow();
+		expect(bare.windowClosed).toEqual({ bed: true });
 	});
 });

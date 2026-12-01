@@ -411,6 +411,7 @@ const hr = {
 	brain_eco_temp: 'Glavna zona na eco (°C)',
 	brain_frost_temp: 'Najniže dopušteno (°C)',
 	brain_min_minutes: 'Najmanji razmak naredbi (min)',
+	brain_window_delay: 'Čekaj prije gašenja zbog otvorenog prozora (min)',
 	schedules: 'Rasporedi',
 	schedules_hint: 'Između blokova vrijedi osnovna temperatura. Rasporede spremi gumbom ispod.',
 	schedule_on: 'raspored uključen · {count} blokova',
@@ -862,6 +863,7 @@ const en: typeof hr = {
 	brain_eco_temp: 'Main zone on eco (°C)',
 	brain_frost_temp: 'Lowest allowed (°C)',
 	brain_min_minutes: 'Least gap between commands (min)',
+	brain_window_delay: 'Wait before an open window stops the heat (min)',
 	schedules: 'Schedules',
 	schedules_hint:
 		'Between blocks the base temperature applies. Save the schedules with the button below.',

@@ -61,6 +61,34 @@ describe('rooms', () => {
 		expect(reading.used.map((u) => u.stale)).toEqual([false, false, false]);
 	});
 
+	it('says since when a window is open: the one open longest', () => {
+		const room: Room = {
+			id: 'r',
+			name: 'Dnevni',
+			sensors: [],
+			aggregation: 'mean',
+			trvs: [],
+			windows: ['binary_sensor.a', 'binary_sensor.b', 'binary_sensor.c']
+		};
+		const win = (entity_id: string, state: string, minutesAgo: number): HaState => ({
+			entity_id,
+			state,
+			attributes: {},
+			last_changed: at(minutesAgo)
+		});
+		const states = {
+			'binary_sensor.a': win('binary_sensor.a', 'on', 3),
+			'binary_sensor.b': win('binary_sensor.b', 'on', 7),
+			'binary_sensor.c': win('binary_sensor.c', 'off', 20)
+		};
+		const reading = roomReading(room, states, NOW, 90);
+		expect(reading.windowOpen).toBe(true);
+		expect(reading.windowOpenSince).toBe(NOW - 7 * 60_000);
+		const closed = roomReading(room, { 'binary_sensor.c': states['binary_sensor.c'] }, NOW, 90);
+		expect(closed.windowOpen).toBe(false);
+		expect(closed.windowOpenSince).toBeUndefined();
+	});
+
 	it('the main zone belongs only to the room of its thermostat', () => {
 		const room: Room = {
 			id: 'r',

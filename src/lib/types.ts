@@ -81,6 +81,8 @@ export interface BrainSettings {
 	house: boolean;
 	/** an open window closes the room's valves */
 	windows: boolean;
+	/** minutes a window must stay open before the room counts as open (0 = at once) */
+	windowDelay: number;
 	/** no room is ever aimed lower */
 	frostTemp: number;
 	/** the house mode lowers the rooms: away to awayTemp, vacation to vacationTemp */
@@ -221,6 +223,7 @@ export const DEFAULT_SETTINGS: Settings = {
 		ecoTemp: 17,
 		house: true,
 		windows: true,
+		windowDelay: 2,
 		frostTemp: 7,
 		followMode: true,
 		awayTemp: 17,
@@ -268,6 +271,8 @@ export interface RoomReading {
 	old: boolean;
 	humidity?: number;
 	windowOpen: boolean;
+	/** since when (ms) the window that has been open longest is open: its last_changed */
+	windowOpenSince?: number;
 }
 
 export interface Status {

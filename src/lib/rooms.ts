@@ -112,7 +112,14 @@ export function roomReading(
 		(!!zone && HEATING_ACTIONS.has(zone.attributes?.hvac_action)) ||
 		(!!ac && HEATING_ACTIONS.has(ac.attributes?.hvac_action));
 	const humidity = room.humidity ? numberOf(states[room.humidity]) : undefined;
-	const windowOpen = room.windows.some((entity) => states[entity]?.state === 'on');
+	const openWindows = room.windows
+		.map((entity) => states[entity])
+		.filter((state) => state?.state === 'on');
+	const windowOpen = openWindows.length > 0;
+	const openedAt = openWindows
+		.map((state) => Date.parse(state.last_changed ?? ''))
+		.filter((time) => Number.isFinite(time));
+	const windowOpenSince = openedAt.length ? Math.min(...openedAt) : undefined;
 	return {
 		roomId: room.id,
 		value: aggregate(fresh, room.aggregation) ?? aggregate(last, room.aggregation),
@@ -125,7 +132,8 @@ export function roomReading(
 		/** a valve, the main thermostat or an AC: there is something to say about heating */
 		controlled: valves.length > 0 || !!zone || !!ac,
 		humidity: humidity !== undefined ? Math.round(humidity) : undefined,
-		windowOpen
+		windowOpen,
+		...(windowOpenSince !== undefined && { windowOpenSince })
 	};
 }
 
