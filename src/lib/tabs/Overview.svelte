@@ -34,13 +34,18 @@
 		arrange,
 		blockKey,
 		buildRows,
+		dropAt,
 		isGroup,
 		moveGroup,
 		moveItem,
 		removeGroup,
 		rowKey,
-		type Target
+		type BlockBox,
+		type Box,
+		type Dragged,
+		type Drop
 	} from '$lib/overview';
+	import { flip } from 'svelte/animate';
 	import { followRoomHistory } from '$lib/roomHistory.svelte';
 	import Panel from '$lib/components/Panel.svelte';
 	import RoomCard from '$lib/components/RoomCard.svelte';
@@ -208,123 +213,148 @@
 			)
 		);
 
-	/* ---- drag & drop ---- */
+	/* ---- drag & drop: where it lands is worked out in lib/overview.ts (dropAt) ---- */
 
-	type Drag = { item: string } | { group: string };
+	const ITEM_ICONS: Record<string, string> = {
+		zone: 'mdi:radiator',
+		ac: 'mdi:air-conditioner',
+		dhw: 'mdi:water-boiler',
+		pressure: 'mdi:gauge',
+		valves: 'mdi:radiator',
+		brain: 'mdi:robot-outline'
+	};
+	const itemIcon = (id: string) =>
+		id.startsWith('room:')
+			? roomById.get(id.slice(5))?.room.icon || 'mdi:home-thermometer-outline'
+			: (ITEM_ICONS[id] ?? 'mdi:view-grid-outline');
+
+	/** a press on a handle: it becomes a drag once the pointer has moved a few pixels */
+	let pending: (Dragged & { x: number; y: number }) | undefined;
 	/** what is dragged, where the pointer is, and where it would land */
-	let drag = $state<(Drag & { x: number; y: number; label: string }) | undefined>();
-	let drop = $state<{
-		target: Target;
-		key: string;
-		side: 'left' | 'right' | 'top' | 'bottom' | 'in';
-	}>();
+	let drag = $state<
+		(Dragged & { x: number; y: number; label: string; icon: string }) | undefined
+	>();
+	let drop = $state<Drop>();
+	let layout = $state<HTMLElement>();
 	let scroller: ReturnType<typeof setInterval> | undefined;
 
-	function start(event: PointerEvent, what: Drag) {
+	const reduced =
+		typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+	/** cards that move on a drop slide into place */
+	const FLIP = { duration: reduced ? 0 : 200 };
+	const START_PX = 5;
+	const EDGE_PX = 70;
+	const OUTSIDE_PX = 40;
+
+	function start(event: PointerEvent, what: Dragged) {
 		if (event.button !== 0) return;
 		event.preventDefault();
-		drag = {
-			...what,
-			x: event.clientX,
-			y: event.clientY,
-			label:
-				'item' in what
-					? itemTitle(what.item)
-					: groupTitle(
-							blocks.find((b) => isGroup(b) && b.group === what.group) as { group: string }
-						)
-		};
-		drop = undefined;
+		stop();
+		pending = { ...what, x: event.clientX, y: event.clientY };
 		window.addEventListener('pointermove', move);
 		window.addEventListener('pointerup', end);
 		window.addEventListener('pointercancel', cancel);
-		// near the top or bottom edge the page scrolls by itself
+		window.addEventListener('keydown', key);
+	}
+
+	function begin(from: NonNullable<typeof pending>, x: number, y: number) {
+		const what: Dragged = 'item' in from ? { item: from.item } : { group: from.group };
+		const group =
+			'group' in what
+				? (blocks.find((b) => isGroup(b) && b.group === what.group) as { group: string })
+				: undefined;
+		drag = {
+			...what,
+			x,
+			y,
+			label: 'item' in what ? itemTitle(what.item) : groupTitle(group!),
+			icon:
+				'item' in what ? itemIcon(what.item) : (GROUPS[what.group]?.icon ?? 'mdi:view-grid-outline')
+		};
+		drop = undefined;
+		// near the top or bottom edge the page scrolls by itself, faster the closer it is
 		scroller = setInterval(() => {
 			if (!drag) return;
-			if (drag.y < 70) window.scrollBy(0, -14);
-			else if (drag.y > innerHeight - 70) window.scrollBy(0, 14);
+			const up = EDGE_PX - drag.y;
+			const down = drag.y - (innerHeight - EDGE_PX);
+			const speed = (depth: number) => 4 + Math.min(1, depth / EDGE_PX) * 26;
+			if (up > 0) window.scrollBy(0, -speed(up));
+			else if (down > 0) window.scrollBy(0, speed(down));
+			else return;
+			aim();
 		}, 16);
 	}
 
 	function move(event: PointerEvent) {
+		if (pending && !drag) {
+			const far = Math.hypot(event.clientX - pending.x, event.clientY - pending.y);
+			if (far < START_PX) return;
+			begin(pending, event.clientX, event.clientY);
+		}
 		if (!drag) return;
 		drag.x = event.clientX;
 		drag.y = event.clientY;
-		drop = targetAt(event.clientX, event.clientY);
+		aim();
 	}
 
-	/** the top-level place by height: before the first block whose middle is below the pointer */
-	function topAt(x: number, y: number): typeof drop {
-		const all = [...document.querySelectorAll<HTMLElement>('[data-block]')];
-		// in a row the blocks share, the place is by the side: before the first whose middle is right of the pointer
-		const across = all.filter((el) => {
-			const r = el.getBoundingClientRect();
-			return el.parentElement?.dataset.shared !== undefined && y >= r.top && y <= r.bottom;
-		});
-		if (across.length > 1) {
-			const before = across.find((el) => {
-				const r = el.getBoundingClientRect();
-				return x < r.left + r.width / 2;
-			});
-			if (before)
-				return {
-					target: { top: Number(before.dataset.block) },
-					key: before.dataset.key!,
-					side: 'left'
-				};
-			const last = across.at(-1)!;
+	const boxOf = (el: Element): Box => {
+		const r = el.getBoundingClientRect();
+		return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+	};
+
+	/** every top-level block and the cards in each panel, as they are on screen */
+	function measure(): BlockBox[] {
+		if (!layout) return [];
+		return [...layout.querySelectorAll<HTMLElement>('[data-block]')].map((el) => {
+			const base = { key: el.dataset.key!, index: Number(el.dataset.block), box: boxOf(el) };
+			const id = el.dataset.group;
+			if (id === undefined) return { ...base, item: el.dataset.item };
+			const head = el.querySelector('h3');
+			const block = blocks.find((b) => isGroup(b) && b.group === id);
 			return {
-				target: { top: Number(last.dataset.block) + 1 },
-				key: last.dataset.key!,
-				side: 'right'
+				...base,
+				group: {
+					id,
+					stacked: el.classList.contains('stacked'),
+					head: head ? boxOf(head) : undefined,
+					size: block && isGroup(block) ? block.items.length : 0,
+					slots: [...el.querySelectorAll<HTMLElement>('[data-item]')].map((slot) => ({
+						id: slot.dataset.item!,
+						index: Number(slot.dataset.index),
+						key: slot.dataset.key!,
+						box: boxOf(slot)
+					}))
+				}
 			};
-		}
-		const hit = all.find((el) => {
-			const r = el.getBoundingClientRect();
-			return y < r.top + r.height / 2;
 		});
-		if (hit)
-			return { target: { top: Number(hit.dataset.block) }, key: hit.dataset.key!, side: 'top' };
-		const last = all.at(-1);
-		return last
-			? { target: { top: blocks.length }, key: last.dataset.key!, side: 'bottom' }
-			: undefined;
 	}
 
-	function targetAt(x: number, y: number): typeof drop {
-		if (!drag) return;
-		const el = document.elementFromPoint(x, y);
-		if (!el?.closest('[data-layout]')) return;
-		if ('item' in drag) {
-			const slot = el.closest<HTMLElement>('[data-item]');
-			if (slot) {
-				if (slot.dataset.item === drag.item) return;
-				const r = slot.getBoundingClientRect();
-				const after = x > r.left + r.width / 2;
-				const index = Number(slot.dataset.index) + (after ? 1 : 0);
-				const inside = slot.dataset.in;
-				return {
-					target: inside ? { group: inside, index } : { top: index },
-					key: slot.dataset.key!,
-					side: after ? 'right' : 'left'
-				};
-			}
-			const group = el.closest<HTMLElement>('[data-group]');
-			if (group) {
-				const id = group.dataset.group!;
-				const block = blocks.find((b) => isGroup(b) && b.group === id);
-				const index = block && isGroup(block) ? block.items.length : 0;
-				return { target: { group: id, index }, key: group.dataset.key!, side: 'in' };
-			}
+	/** the drop target under the pointer; where there is nothing new, the last one stays */
+	function aim() {
+		if (!drag || !layout) return;
+		const { x, y } = drag;
+		const r = layout.getBoundingClientRect();
+		const out =
+			x < r.left - OUTSIDE_PX ||
+			x > r.right + OUTSIDE_PX ||
+			y < r.top - OUTSIDE_PX ||
+			y > r.bottom + OUTSIDE_PX;
+		if (out) {
+			drop = undefined;
+			return;
 		}
-		return topAt(x, y);
+		const what: Dragged = 'item' in drag ? { item: drag.item } : { group: drag.group };
+		const next = dropAt(x, y, measure(), what, blocks);
+		if (next !== 'keep') drop = next;
 	}
 
 	function stop() {
 		window.removeEventListener('pointermove', move);
 		window.removeEventListener('pointerup', end);
 		window.removeEventListener('pointercancel', cancel);
+		window.removeEventListener('keydown', key);
 		clearInterval(scroller);
+		pending = undefined;
 		drag = undefined;
 		drop = undefined;
 	}
@@ -339,12 +369,19 @@
 
 	const cancel = () => stop();
 
+	function key(event: KeyboardEvent) {
+		if (event.key !== 'Escape') return;
+		event.preventDefault();
+		stop();
+	}
+
 	$effect(() => {
-		if (!$editMode && drag) stop();
+		if (!$editMode && (drag || pending)) stop();
 	});
 	onMount(() => stop);
 
-	const markOf = (key: string) => (drop?.key === key ? drop.side : undefined);
+	/** a panel lights up when a card would go into it; lines are drawn by the marker */
+	const markOf = (key: string) => (drop?.key === key && drop.side === 'in' ? 'in' : undefined);
 
 	const ALERT_ICONS: Record<AlertKind, string> = {
 		cold: 'mdi:snowflake-alert',
@@ -750,8 +787,12 @@
 				{/if}
 			</h3>
 			<div class="cards">
-				{#each group.items as id, index (id)}
-					{#if shown(id)}{@render slot(id, group.group, index)}{/if}
+				{#each group.items
+					.map((id, index) => ({ id, index }))
+					.filter((entry) => shown(entry.id)) as entry (entry.id)}
+					<div class="cell" animate:flip={FLIP}>
+						{@render slot(entry.id, group.group, entry.index)}
+					</div>
 				{/each}
 			</div>
 			{#if $editMode && !group.items.some(shown)}
@@ -760,24 +801,28 @@
 		</section>
 	{/snippet}
 
-	<div class="layout" data-layout>
+	<div class="layout" data-layout bind:this={layout}>
 		{#each rows as row (rowKey(row))}
-			{#if 'wide' in row}
-				{@render panel(row.wide.group, row.wide.index, false)}
-			{:else if row.blocks.length === 1 && 'group' in row.blocks[0]}
-				<!-- a small panel with nothing next to it: its cards side by side, as a wide one -->
-				{@render panel(row.blocks[0].group, row.blocks[0].index, false)}
-			{:else}
-				<div class="shared" data-shared>
-					{#each row.blocks as entry (blockKey(entry))}
-						{#if 'group' in entry}
-							{@render panel(entry.group, entry.index, true)}
-						{:else}
-							{@render slot(entry.id, '', entry.index)}
-						{/if}
-					{/each}
-				</div>
-			{/if}
+			<div class="row" animate:flip={FLIP}>
+				{#if 'wide' in row}
+					{@render panel(row.wide.group, row.wide.index, false)}
+				{:else if row.blocks.length === 1 && 'group' in row.blocks[0]}
+					<!-- a small panel with nothing next to it: its cards side by side, as a wide one -->
+					{@render panel(row.blocks[0].group, row.blocks[0].index, false)}
+				{:else}
+					<div class="shared" data-shared>
+						{#each row.blocks as entry (blockKey(entry))}
+							<div class="cell" animate:flip={FLIP}>
+								{#if 'group' in entry}
+									{@render panel(entry.group, entry.index, true)}
+								{:else}
+									{@render slot(entry.id, '', entry.index)}
+								{/if}
+							</div>
+						{/each}
+					</div>
+				{/if}
+			</div>
 		{/each}
 	</div>
 
@@ -785,9 +830,19 @@
 		<p class="w-card">{$t('no_rooms')}</p>
 	{/if}
 
+	{#if drag && drop?.mark}
+		<div
+			class="marker"
+			style:left="{drop.mark.left}px"
+			style:top="{drop.mark.top}px"
+			style:width="{drop.mark.right - drop.mark.left}px"
+			style:height="{drop.mark.bottom - drop.mark.top}px"
+		></div>
+	{/if}
+
 	{#if drag}
 		<div class="ghost" style:left="{drag.x}px" style:top="{drag.y}px">
-			<Icon icon="mdi:drag" height="1rem" />{drag.label}
+			<Icon icon={drag.icon} height="1.25rem" />{drag.label}
 		</div>
 	{/if}
 </main>
@@ -1001,7 +1056,7 @@
 		gap: 0.8rem;
 	}
 
-	.group.stacked > .cards > .slot {
+	.group.stacked > .cards > .cell {
 		flex: 1;
 	}
 
@@ -1031,48 +1086,31 @@
 		opacity: 0.35;
 	}
 
-	/* where a dragged card or panel would land */
-	[data-mark='left']::before,
-	[data-mark='right']::before,
-	[data-mark='top']::before,
-	[data-mark='bottom']::before {
-		content: '';
-		position: absolute;
-		z-index: 3;
+	/* a block or card with what moves when the layout changes */
+	.cell {
+		display: grid;
+		min-width: 0;
+	}
+
+	/* where a dragged card or panel would land: one line that glides between places */
+	.marker {
+		position: fixed;
+		z-index: 40;
 		border-radius: 2px;
 		background: #7fb4f0;
 		box-shadow: 0 0 10px #3987e5;
 		pointer-events: none;
+		transition:
+			left 120ms ease,
+			top 120ms ease,
+			width 120ms ease,
+			height 120ms ease;
 	}
 
-	[data-mark='left']::before,
-	[data-mark='right']::before {
-		top: 0;
-		bottom: 0;
-		width: 4px;
-	}
-
-	[data-mark='left']::before {
-		left: -0.55rem;
-	}
-
-	[data-mark='right']::before {
-		right: -0.55rem;
-	}
-
-	[data-mark='top']::before,
-	[data-mark='bottom']::before {
-		left: 0;
-		right: 0;
-		height: 4px;
-	}
-
-	[data-mark='top']::before {
-		top: -0.6rem;
-	}
-
-	[data-mark='bottom']::before {
-		bottom: -0.6rem;
+	@media (prefers-reduced-motion: reduce) {
+		.marker {
+			transition: none;
+		}
 	}
 
 	.group {
@@ -1157,12 +1195,13 @@
 		transform: translate(0.8rem, 0.8rem);
 		display: inline-flex;
 		align-items: center;
-		gap: 0.35rem;
-		padding: 0.45rem 0.85rem;
+		gap: 0.45rem;
+		padding: 0.6rem 1.05rem;
 		border-radius: 2rem;
 		background: #3987e5;
 		color: white;
-		font-size: 0.9rem;
+		font-size: 1rem;
+		font-weight: 500;
 		pointer-events: none;
 		box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
 	}
@@ -1263,7 +1302,7 @@
 			align-items: start;
 		}
 
-		.group.stacked > .cards > .slot {
+		.group.stacked > .cards > .cell {
 			flex: none;
 		}
 
