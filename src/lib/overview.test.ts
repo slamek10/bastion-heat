@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { arrange, defaultLayout, moveGroup, moveItem, removeGroup } from './overview';
+import {
+	arrange,
+	buildRows,
+	defaultLayout,
+	moveGroup,
+	moveItem,
+	removeGroup,
+	rowKey,
+	type Row
+} from './overview';
+import type { OverviewBlock } from './types';
 
 describe('arrange', () => {
 	it('starts from the default panels', () => {
@@ -77,5 +87,65 @@ describe('panels', () => {
 		const next = removeGroup(defaultLayout([]), 'water');
 		expect(next[1]).toEqual({ item: 'dhw' });
 		expect(next[2]).toEqual({ item: 'pressure' });
+	});
+});
+
+describe('buildRows', () => {
+	const all = () => true;
+	/** a row as short names: a wide panel, or the blocks that share it */
+	const names = (rows: Row[]) =>
+		rows.map((row) =>
+			'wide' in row
+				? `wide:${row.wide.group.group}`
+				: row.blocks.map((entry) => ('group' in entry ? entry.group.group : entry.id)).join('+')
+		);
+	const saved: OverviewBlock[] = [
+		{ group: 'central', items: ['zone', 'ac'] },
+		{ group: 'rooms', items: ['room:a', 'room:b', 'room:c'] },
+		{ group: 'water', items: ['dhw', 'pressure'] },
+		{ item: 'brain' },
+		{ item: 'valves' }
+	];
+
+	it('puts small panels and loose cards next to each other; a wide panel takes its own row', () => {
+		// central has 2 cards: small, but alone in its row before the wide rooms panel
+		expect(names(buildRows(saved, all, false))).toEqual([
+			'central',
+			'wide:rooms',
+			'water+brain+valves'
+		]);
+		const rows = buildRows(saved, all, false);
+		const shared = rows[2] as Extract<Row, { blocks: unknown }>;
+		expect(shared.blocks.map((entry) => entry.index)).toEqual([2, 3, 4]);
+		expect(rows.map(rowKey)).toEqual(['g:central', 'g:rooms', 'g:water']);
+	});
+
+	it('counts only the shown cards', () => {
+		const hidden = new Set(['ac', 'room:c']);
+		const shown = (id: string) => !hidden.has(id);
+		// rooms shows 2 cards now: small, and it joins the run around it
+		expect(names(buildRows(saved, shown, false))).toEqual(['central+rooms+water+brain+valves']);
+	});
+
+	it('a third shown card makes a panel wide and breaks the run', () => {
+		const blocks: OverviewBlock[] = [
+			{ item: 'brain' },
+			{ group: 'water', items: ['dhw', 'pressure', 'zone'] },
+			{ item: 'valves' }
+		];
+		expect(names(buildRows(blocks, all, false))).toEqual(['brain', 'wide:water', 'valves']);
+		const fewer = (id: string) => id !== 'zone';
+		expect(names(buildRows(blocks, fewer, false))).toEqual(['brain+water+valves']);
+	});
+
+	it('leaves out an empty panel and hidden cards, except an empty panel while editing', () => {
+		const blocks: OverviewBlock[] = [
+			{ group: 'empty', items: [] },
+			{ item: 'brain' },
+			{ item: 'ac' }
+		];
+		const shown = (id: string) => id !== 'ac';
+		expect(names(buildRows(blocks, shown, false))).toEqual(['brain']);
+		expect(names(buildRows(blocks, shown, true))).toEqual(['empty+brain']);
 	});
 });

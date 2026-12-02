@@ -101,4 +101,46 @@ export function removeGroup(blocks: OverviewBlock[], group: string): OverviewBlo
 	);
 }
 
+/** a panel's place among the top blocks */
+export type GroupAt = { group: Extract<OverviewBlock, { group: string }>; index: number };
+/** a loose card's place among the top blocks */
+export type ItemAt = { id: string; index: number };
+
+/**
+ * Pregled's rows: a panel with more than two shown cards is wide and takes a
+ * row of its own; every other run of loose cards and small panels shares a
+ * row, in the saved order. A panel with nothing shown is left out, except
+ * while editing (then it counts as small).
+ */
+export type Row = { wide: GroupAt } | { blocks: (GroupAt | ItemAt)[] };
+
+export const WIDE_AFTER = 2;
+
+export function buildRows(
+	blocks: OverviewBlock[],
+	shown: (id: string) => boolean,
+	editing: boolean
+): Row[] {
+	const out: Row[] = [];
+	const share = (entry: GroupAt | ItemAt) => {
+		const last = out.at(-1);
+		if (last && 'blocks' in last) last.blocks.push(entry);
+		else out.push({ blocks: [entry] });
+	};
+	blocks.forEach((block, index) => {
+		if (isGroup(block)) {
+			const count = block.items.filter(shown).length;
+			if (!count && !editing) return;
+			if (count > WIDE_AFTER) out.push({ wide: { group: block, index } });
+			else share({ group: block, index });
+		} else if (shown(block.item)) share({ id: block.item, index });
+	});
+	return out;
+}
+
+/** a stable key for a row and for a block in it */
+export const blockKey = (entry: GroupAt | ItemAt) =>
+	'group' in entry ? `g:${entry.group.group}` : `i:${entry.id}`;
+export const rowKey = (row: Row) => ('wide' in row ? blockKey(row.wide) : blockKey(row.blocks[0]));
+
 export { isGroup };

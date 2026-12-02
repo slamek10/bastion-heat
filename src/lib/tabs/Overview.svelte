@@ -30,7 +30,17 @@
 	import type { Key } from '$lib/i18n';
 	import { numberOf } from '$lib/rooms';
 	import { pressureState, targetFlow } from '$lib/curve';
-	import { arrange, isGroup, moveGroup, moveItem, removeGroup, type Target } from '$lib/overview';
+	import {
+		arrange,
+		blockKey,
+		buildRows,
+		isGroup,
+		moveGroup,
+		moveItem,
+		removeGroup,
+		rowKey,
+		type Target
+	} from '$lib/overview';
 	import { followRoomHistory } from '$lib/roomHistory.svelte';
 	import Panel from '$lib/components/Panel.svelte';
 	import RoomCard from '$lib/components/RoomCard.svelte';
@@ -180,24 +190,8 @@
 	const groupTitle = (block: { group: string; title?: string }) =>
 		block.title || $t(GROUPS[block.group]?.key ?? 'panel_new');
 
-	/** loose cards next to each other share one grid; a panel takes the whole width */
-	type Row =
-		| { group: Extract<OverviewBlock, { group: string }>; index: number }
-		| { loose: { id: string; index: number }[] };
-	let rows = $derived.by(() => {
-		const out: Row[] = [];
-		blocks.forEach((block, index) => {
-			if (isGroup(block)) {
-				if ($editMode || block.items.some(shown)) out.push({ group: block, index });
-				return;
-			}
-			if (!shown(block.item)) return;
-			const last = out.at(-1);
-			if (last && 'loose' in last) last.loose.push({ id: block.item, index });
-			else out.push({ loose: [{ id: block.item, index }] });
-		});
-		return out;
-	});
+	/** a panel with more than two cards takes a row; small panels and loose cards share one (lib/overview.ts) */
+	let rows = $derived(buildRows(blocks, shown, $editMode));
 
 	const store = (next: OverviewBlock[]) => saveSettings({ overview: next }).catch(() => {});
 
@@ -260,8 +254,31 @@
 	}
 
 	/** the top-level place by height: before the first block whose middle is below the pointer */
-	function topAt(y: number): typeof drop {
+	function topAt(x: number, y: number): typeof drop {
 		const all = [...document.querySelectorAll<HTMLElement>('[data-block]')];
+		// in a row the blocks share, the place is by the side: before the first whose middle is right of the pointer
+		const across = all.filter((el) => {
+			const r = el.getBoundingClientRect();
+			return el.parentElement?.dataset.shared !== undefined && y >= r.top && y <= r.bottom;
+		});
+		if (across.length > 1) {
+			const before = across.find((el) => {
+				const r = el.getBoundingClientRect();
+				return x < r.left + r.width / 2;
+			});
+			if (before)
+				return {
+					target: { top: Number(before.dataset.block) },
+					key: before.dataset.key!,
+					side: 'left'
+				};
+			const last = across.at(-1)!;
+			return {
+				target: { top: Number(last.dataset.block) + 1 },
+				key: last.dataset.key!,
+				side: 'right'
+			};
+		}
 		const hit = all.find((el) => {
 			const r = el.getBoundingClientRect();
 			return y < r.top + r.height / 2;
@@ -300,7 +317,7 @@
 				return { target: { group: id, index }, key: group.dataset.key!, side: 'in' };
 			}
 		}
-		return topAt(y);
+		return topAt(x, y);
 	}
 
 	function stop() {
@@ -687,62 +704,77 @@
 		</div>
 	{/if}
 
+	{#snippet panel(
+		group: Extract<OverviewBlock, { group: string }>,
+		index: number,
+		stacked: boolean
+	)}
+		<section
+			class="w-card group"
+			class:lifted={drag && 'group' in drag && drag.group === group.group}
+			class:stacked
+			data-group={group.group}
+			data-block={index}
+			data-key="group:{group.group}"
+			data-mark={markOf(`group:${group.group}`)}
+		>
+			<h3>
+				{#if $editMode}
+					<button
+						class="handle inline"
+						onpointerdown={(event) => start(event, { group: group.group })}
+						aria-label="{$t('panel_drag')}: {groupTitle(group)}"
+						title={$t('panel_drag')}
+					>
+						<Icon icon="mdi:drag" height="1.2rem" />
+					</button>
+					<input
+						class="group-name"
+						value={groupTitle(group)}
+						maxlength="40"
+						aria-label={$t('panel_name')}
+						onchange={(event) => renameGroup(group.group, event.currentTarget.value)}
+						onkeydown={(event) => event.key === 'Enter' && event.currentTarget.blur()}
+					/>
+					<button
+						class="remove"
+						onclick={() => store(removeGroup(blocks, group.group))}
+						aria-label={$t('panel_remove')}
+						title={$t('panel_remove')}
+					>
+						<Icon icon="mdi:trash-can-outline" height="1.1rem" />
+					</button>
+				{:else}
+					<Icon icon={GROUPS[group.group]?.icon ?? 'mdi:view-grid-outline'} height="1.15rem" />
+					<span>{groupTitle(group)}</span>
+				{/if}
+			</h3>
+			<div class="cards">
+				{#each group.items as id, index (id)}
+					{#if shown(id)}{@render slot(id, group.group, index)}{/if}
+				{/each}
+			</div>
+			{#if $editMode && !group.items.some(shown)}
+				<p class="empty w-dim">{$t('panel_empty')}</p>
+			{/if}
+		</section>
+	{/snippet}
+
 	<div class="layout" data-layout>
-		{#each rows as row ('group' in row ? `g:${row.group.group}` : `l:${row.loose[0].id}`)}
-			{#if 'group' in row}
-				{@const group = row.group}
-				<section
-					class="w-card group"
-					class:lifted={drag && 'group' in drag && drag.group === group.group}
-					data-group={group.group}
-					data-block={row.index}
-					data-key="group:{group.group}"
-					data-mark={markOf(`group:${group.group}`)}
-				>
-					<h3>
-						{#if $editMode}
-							<button
-								class="handle inline"
-								onpointerdown={(event) => start(event, { group: group.group })}
-								aria-label="{$t('panel_drag')}: {groupTitle(group)}"
-								title={$t('panel_drag')}
-							>
-								<Icon icon="mdi:drag" height="1.2rem" />
-							</button>
-							<input
-								class="group-name"
-								value={groupTitle(group)}
-								maxlength="40"
-								aria-label={$t('panel_name')}
-								onchange={(event) => renameGroup(group.group, event.currentTarget.value)}
-								onkeydown={(event) => event.key === 'Enter' && event.currentTarget.blur()}
-							/>
-							<button
-								class="remove"
-								onclick={() => store(removeGroup(blocks, group.group))}
-								aria-label={$t('panel_remove')}
-								title={$t('panel_remove')}
-							>
-								<Icon icon="mdi:trash-can-outline" height="1.1rem" />
-							</button>
-						{:else}
-							<Icon icon={GROUPS[group.group]?.icon ?? 'mdi:view-grid-outline'} height="1.15rem" />
-							<span>{groupTitle(group)}</span>
-						{/if}
-					</h3>
-					<div class="cards">
-						{#each group.items as id, index (id)}
-							{#if shown(id)}{@render slot(id, group.group, index)}{/if}
-						{/each}
-					</div>
-					{#if $editMode && !group.items.some(shown)}
-						<p class="empty w-dim">{$t('panel_empty')}</p>
-					{/if}
-				</section>
+		{#each rows as row (rowKey(row))}
+			{#if 'wide' in row}
+				{@render panel(row.wide.group, row.wide.index, false)}
+			{:else if row.blocks.length === 1 && 'group' in row.blocks[0]}
+				<!-- a small panel with nothing next to it: its cards side by side, as a wide one -->
+				{@render panel(row.blocks[0].group, row.blocks[0].index, false)}
 			{:else}
-				<div class="cards loose">
-					{#each row.loose as item (item.id)}
-						{@render slot(item.id, '', item.index)}
+				<div class="shared" data-shared>
+					{#each row.blocks as entry (blockKey(entry))}
+						{#if 'group' in entry}
+							{@render panel(entry.group, entry.index, true)}
+						{:else}
+							{@render slot(entry.id, '', entry.index)}
+						{/if}
 					{/each}
 				</div>
 			{/if}
@@ -947,8 +979,30 @@
 		align-items: start;
 	}
 
-	.cards.loose {
+	/* small panels and loose cards in one row, all as tall as the tallest */
+	.shared {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+		align-items: stretch;
 		gap: 1rem;
+	}
+
+	/* a small panel in a shared row: its cards one above the other, splitting its height */
+	.group.stacked {
+		display: flex;
+		flex-direction: column;
+	}
+
+	.group.stacked > .cards {
+		display: flex;
+		flex-direction: column;
+		flex: 1;
+		align-items: stretch;
+		gap: 0.8rem;
+	}
+
+	.group.stacked > .cards > .slot {
+		flex: 1;
 	}
 
 	/* a panel's own cards: lighter, so the panel reads as one thing */
@@ -1199,8 +1253,18 @@
 			padding: 0 0.75rem calc(7rem + env(safe-area-inset-bottom));
 		}
 
-		.cards {
+		.cards,
+		.shared {
 			grid-template-columns: minmax(0, 1fr);
+		}
+
+		/* one column: every card at its own height */
+		.shared {
+			align-items: start;
+		}
+
+		.group.stacked > .cards > .slot {
+			flex: none;
 		}
 
 		.group {
